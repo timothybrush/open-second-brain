@@ -416,6 +416,88 @@ function quotedOnOneLine(quote: '"' | "'", escape: QuoteEscape): string {
 }
 
 /**
+ * An opening quote whose value does not close on its line but on a later
+ * one, read to that real closing quote ({@link closedRest}, no bound).
+ */
+function openAcrossLines(quote: '"' | "'", escape: QuoteEscape): string {
+  return `${quote}(?!${closedRest(quote, escape, false)})${closedRest(quote, escape, true)}`;
+}
+
+/**
+ * A label's quoted value that closes on a later line, as any rule may read
+ * it: double quotes with backslash escapes, single quotes with them and
+ * without.
+ */
+const LABEL_VALUE_ACROSS_LINES =
+  `(?:${openAcrossLines('"', "backslash")}|${openAcrossLines("'", "backslash")}|` +
+  `${openAcrossLines("'", "none")})`;
+
+/** A line break, with the white space before it and every blank line after it. */
+const ON_LATER_LINE = `[ \\t]*(?:\\r\\n?|\\n)\\s*`;
+
+/** A credential word with no letter or digit right before it, a suffix included. */
+const LABEL_WORD = `(?<![A-Za-z0-9])(?:${KEY_PATTERN})(?:${LABEL_SUFFIX})?`;
+
+/** What closes a quoted key after its word: its quote (escaped in escaped JSON), a subscript bracket. */
+const KEY_CLOSE = `(?:\\\\?["'\`]\\]?|\\])`;
+
+/**
+ * A label, where it starts, whose value goes on past its line, read up to
+ * where that value's last line goes on:
+ *
+ * - a credential word, a quoted key's close after it or not
+ *   ({@link KEY_CLOSE}), and a sign, or a flag ending in one and white
+ *   space, and then a quoted value that closes on a later line (never the
+ *   key's own closing quote, which a sign or white space has to follow);
+ * - a quoted key whose sign or value stands on a later line than the key,
+ *   as the JSON rules read white space and line breaks around the sign;
+ * - an assignment whose `=` or value stands on a later line, as the
+ *   assignment rules read them;
+ * - a `Bearer` scheme whose token stands on a later line.
+ *
+ * The rules read a value to the end of a line one after the other, so the
+ * rule that reads this label may have run already: taken with the rest of
+ * the line, the label would be gone and its later lines would stand where
+ * nothing names them.
+ */
+const LABEL_PAST_LINE =
+  `(?:${LABEL_WORD}` +
+  `(?:(?:${KEY_CLOSE}?[ \\t]*(?:=>|[:=])[ \\t]*|[ \\t]+)${LABEL_VALUE_ACROSS_LINES}|` +
+  `${KEY_CLOSE}(?:[ \\t]*(?:=>|[:=])${ON_LATER_LINE}|${ON_LATER_LINE}(?:=>|[:=])\\s*)` +
+  `(?:${LABEL_VALUE_ACROSS_LINES})?|` +
+  `(?:[ \\t]*=>?${ON_LATER_LINE}|${ON_LATER_LINE}=>?\\s*)(?:${LABEL_VALUE_ACROSS_LINES})?)|` +
+  `(?<![A-Za-z0-9])Bearer${ON_LATER_LINE}(?:${LABEL_VALUE_ACROSS_LINES})?)`;
+
+/**
+ * The same label from the first character of its word: a key's opening
+ * quote, a flag's dashes and the identifier parts in front of the
+ * credential word. Read only where no identifier character stands before,
+ * so each word is walked once.
+ */
+const LABEL_PAST_LINE_START = `(?<![A-Za-z0-9._-])(?:\\\\?["'\`])?-{0,2}(?:[A-Za-z0-9]+[-_.]){0,8}${LABEL_PAST_LINE}`;
+
+/**
+ * Bound on how many labels in a row {@link LINE_REST} reads on past their
+ * lines in one match. On a repetition of a group some tens of thousands
+ * long, with more of the pattern after it, the regular expression engine
+ * answers no match at all, and the whole value would stand.
+ */
+const LABELS_PAST_LINE_MAX = 256;
+
+/**
+ * The rest of a line after a value, and of every later line a label on it
+ * carries its own value onto ({@link LABEL_PAST_LINE}), one after the
+ * other: the line where the last such value goes on is read to its end.
+ * Past {@link LABELS_PAST_LINE_MAX} such labels, the reading ends where the
+ * next one starts ({@link LABEL_PAST_LINE_START}), so that label stays whole
+ * for the rules that read it, this one included on its next match. The
+ * readings that hide a value to the end of its line read that end so.
+ */
+const LINE_REST =
+  `(?:[^\\r\\n]*?${LABEL_PAST_LINE}){0,${LABELS_PAST_LINE_MAX}}` +
+  `(?:[^\\r\\n]*?(?=${LABEL_PAST_LINE_START})|[^\\r\\n]*)`;
+
+/**
  * A quoted value that does not close on its line but on a later one, read
  * to its real closing quote however far that is ({@link closedRest}, with
  * no bound, so a long value is never cut at the end of its first line and
@@ -423,14 +505,13 @@ function quotedOnOneLine(quote: '"' | "'", escape: QuoteEscape): string {
  * closing quote it finds may be the opening quote of a later label's
  * value; that label is inside this value then, and reading on to the end of
  * the line hides the value it opened instead of leaving it standing behind
- * a label that is gone. A quote that closes nowhere is an unfinished value
- * ({@link unfinishedQuoted}).
+ * a label that is gone. A label after the closing quote whose own value
+ * goes on past that line is read with its value, to the end of the line
+ * where that value goes on ({@link LINE_REST}). A quote that closes
+ * nowhere is an unfinished value ({@link unfinishedQuoted}).
  */
 function quotedAcrossLines(quote: '"' | "'", escape: QuoteEscape): string {
-  return (
-    `${quote}(?!${closedRest(quote, escape, false)})` +
-    `${closedRest(quote, escape, true)}[^\\r\\n]*`
-  );
+  return `${openAcrossLines(quote, escape)}${LINE_REST}`;
 }
 
 /**
@@ -478,7 +559,9 @@ const BEARER_TOKEN = `[${BEARER_CHARS}]+?(?=${GLUED_LABEL}["']?[ \\t]*[:=]|[^${B
  * before the rules of most labels), it is read to its closing quote and
  * on to the end of its line: everything the rule of the label inside it
  * would hide on that line is hidden with it, and no word of the value
- * between its first word and that label is left standing.
+ * between its first word and that label is left standing. An end of a line
+ * is read on through a later line a label on it carries its value onto
+ * ({@link LINE_REST}).
  * A placeholder with a label or another placeholder glued behind it, with
  * a label glued on directly, or with a quote that ends a string after it
  * ({@link STRING_END}), is the value such a reading left on an earlier run:
@@ -497,8 +580,8 @@ function wordValue(singleQuoteEscape: QuoteEscape, whole: boolean): string {
           `${quotedOnOneLine("'", singleQuoteEscape)}${GLUED_TAIL}`,
         ]
       : [
-          `${quotedOnOneLine('"', "backslash")}[^\\r\\n]*`,
-          `${quotedOnOneLine("'", singleQuoteEscape)}[^\\r\\n]*`,
+          `${quotedOnOneLine('"', "backslash")}${LINE_REST}`,
+          `${quotedOnOneLine("'", singleQuoteEscape)}${LINE_REST}`,
         ]),
     quotedAcrossLines('"', "backslash"),
     quotedAcrossLines("'", singleQuoteEscape),
@@ -632,19 +715,21 @@ const BEARER_HEADER_DONE = `Bearer\\s+${PLACEHOLDER_PATTERN}`;
 // word stands inside it ({@link keyFreeQuoted}); otherwise to its closing
 // quote on its own line, an escaped or doubled quote no close, and when
 // that quote is on a later line on to the end of that line: the quote may
-// open a later label's value, and the label is inside this value then. The
-// replacement keeps the value's line breaks. A value that never closes runs
-// to the end of its line and keeps an unfinished placeholder
-// ({@link unfinishedQuote}).
+// open a later label's value, and the label is inside this value then. An
+// end of a line is read on through a later line a label on it carries its
+// own value onto ({@link LINE_REST}): the rule of that label may have run
+// already. The replacement keeps the value's line breaks. A value that
+// never closes runs to the end of its line and keeps an unfinished
+// placeholder ({@link unfinishedQuote}).
 // A `Bearer <placeholder>` value is the header the
 // Bearer pass already redacted: it is matched as a unit and left as it
 // stands, scheme word included, and the rest of the line is read on.
 const COLON_VALUE_RE = new RegExp(
   `(?<!")\\b(${KEY_PATTERN})([ \\t]*:[ \\t]*)` +
     `(${UNFINISHED_HELD}|${keyFreeQuoted('"', "backslash")}|${keyFreeQuoted("'", "doubled")}|` +
-    `${quotedOnOneLine('"', "backslash")}[^\\r\\n]*|${quotedOnOneLine("'", "doubled")}[^\\r\\n]*|` +
+    `${quotedOnOneLine('"', "backslash")}${LINE_REST}|${quotedOnOneLine("'", "doubled")}${LINE_REST}|` +
     `${quotedAcrossLines('"', "backslash")}|${quotedAcrossLines("'", "doubled")}|` +
-    `"[^"]*"[^\\r\\n]*|'[^']*'[^\\r\\n]*|${BEARER_HEADER_DONE}|[^\\r\\n]+)`,
+    `"[^"]*"${LINE_REST}|'[^']*'${LINE_REST}|${BEARER_HEADER_DONE}|(?=[^\\r\\n])${LINE_REST})`,
   "gi",
 );
 
@@ -680,9 +765,9 @@ const COLON_QUOTED_LINES_RE = new RegExp(
 const COLON_WIDE_RE = new RegExp(
   `(?<![A-Za-z0-9])((?:${KEY_PATTERN})(?:${LABEL_SUFFIX})?)([ \\t]*:[ \\t]*)` +
     `(${UNFINISHED_HELD}|${keyFreeQuoted('"', "backslash")}|${keyFreeQuoted("'", "doubled")}|` +
-    `${quotedOnOneLine('"', "backslash")}[^\\r\\n]*|${quotedOnOneLine("'", "doubled")}[^\\r\\n]*|` +
+    `${quotedOnOneLine('"', "backslash")}${LINE_REST}|${quotedOnOneLine("'", "doubled")}${LINE_REST}|` +
     `${quotedAcrossLines('"', "backslash")}|${quotedAcrossLines("'", "doubled")}|` +
-    `${BEARER_HEADER_DONE}|[^\\r\\n]+)`,
+    `${BEARER_HEADER_DONE}|(?=[^\\r\\n])${LINE_REST})`,
   "gi",
 );
 
@@ -751,6 +836,16 @@ const YAML_SECRET_LIST_BLOCK_RE = new RegExp(
 );
 
 /**
+ * The sign of a JSON or Python-literal entry: a colon, an equals sign, or
+ * a hash rocket read whole. An equals sign with `>` after it is the rocket,
+ * never a sign with a value `>` after it: read so when the rule declined
+ * the quoted value after the rocket, the key would be taken with `>` as its
+ * value, and the rules after it, which read the key, would find it gone and
+ * leave the value standing.
+ */
+const ENTRY_SIGN = `(?:=>|[:=](?!>))`;
+
+/**
  * An unquoted value of a JSON or Python-literal entry: a number, a literal,
  * or any other bare word, read whole up to white space or the separator or
  * bracket that ends it. It stops at white space: read further, it would
@@ -759,10 +854,71 @@ const YAML_SECRET_LIST_BLOCK_RE = new RegExp(
  */
 const BARE_ENTRY_VALUE = `[^\\s"',:{}\\[\\]][^\\s,}\\]]*`;
 
+/** Bound on the length of the next member's key {@link NEXT_MEMBER} reads. */
+const MEMBER_KEY_MAX = 256;
+
+/**
+ * A key that starts a member of an object or a literal: its opening quote
+ * follows `{` or a comma, white space and line breaks allowed between them.
+ * Read after the quote, so the look back runs once per quote, over the
+ * white space before it only.
+ */
+const MEMBER_KEY_START = `(["'])(?<=[{,]\\s*["'])`;
+
+/**
+ * What follows a value that is a whole member of an object or a literal:
+ * the next member's quoted key and its sign after a comma (a key of at most
+ * {@link MEMBER_KEY_MAX} characters with no escape in it), or the brace that
+ * closes the object, then only more closing brackets and a comma before
+ * the end of the line. White space and line breaks are allowed before the
+ * comma or the brace. Any other text after the value (a quoted string with
+ * no sign after it, prose after the brace) is no proof that the value is a
+ * member.
+ */
+const NEXT_MEMBER =
+  `(?=\\s*(?:,\\s*(?:"[^"\\\\\\r\\n]{0,${MEMBER_KEY_MAX}}"|'[^'\\\\\\r\\n]{0,${MEMBER_KEY_MAX}}')\\s*(?::|=>)|` +
+  `\\}(?:[ \\t]*[}\\]])*[ \\t]*(?:,[ \\t]*)?(?:\\r|\\n|(?![\\s\\S]))))`;
+
+/**
+ * A quoted value of a member read to its real closing quote on its line,
+ * when the next member or the closing brace follows that quote
+ * ({@link NEXT_MEMBER}): the value is a whole string of the object, so a
+ * label inside it names nothing past its closing quote, and the whole
+ * string is hidden with it while the next members stay. A value that no
+ * such text follows is left to the readings that hide a value with a label
+ * inside it to the end of its line.
+ */
+function entryValue(quote: '"' | "'"): string {
+  return `${quotedOnOneLine(quote, "backslash")}${NEXT_MEMBER}`;
+}
+
+/**
+ * A member of an object or a literal under a credential key
+ * (`{"db_password": "…", "next": …}`, `{'password': '…'}`): the key
+ * starts a member ({@link MEMBER_KEY_START}), a colon or `=>` follows it, and
+ * its quoted value is a whole member ({@link entryValue}). Only such a value
+ * is hidden to its closing quote with a label inside it. An assignment, a
+ * subscript, a flag or prose with the same key is left to
+ * {@link JSON_ENTRY_RE}, {@link JSON_WIDE_ENTRY_RE} and the rules after
+ * them, where a value with a label inside is hidden to the end of its line.
+ */
+const JSON_MEMBER_RE = new RegExp(
+  `(${MEMBER_KEY_START}${LABEL_PATTERN}\\2\\s*(?::|=>)\\s*)` +
+    `(${entryValue('"')}|${entryValue("'")})`,
+  "gi",
+);
+
 // `"key": "value"` JSON entries. Every value, a number or a literal
-// included, becomes a JSON string, so the entry stays valid JSON.
+// included, becomes a JSON string, so the entry stays valid JSON. A quoted
+// value is taken whole here when no label stands inside it
+// ({@link keyFreeQuoted}). With one inside, a member of an object was read
+// before ({@link JSON_MEMBER_RE}); in any other place (an assignment, a
+// subscript) the label may name what follows the closing quote, so a value
+// that closes on a later line is hidden to its close and the rest of that
+// line ({@link quotedAcrossLines}), and one that closes on its own line is
+// left to the rules after this one, which hide it to the end of its line.
 const JSON_ENTRY_RE = new RegExp(
-  `("(?:${KEY_PATTERN})"\\]?\\s*(?:=>|[:=])\\s*)(${UNFINISHED_HELD}|"${closedRest('"', "backslash", true)}|${unfinishedQuoted('"', "backslash")}|${BARE_ENTRY_VALUE})`,
+  `("(?:${KEY_PATTERN})"\\]?\\s*${ENTRY_SIGN}\\s*)(${UNFINISHED_HELD}|${keyFreeQuoted('"', "backslash")}|${quotedAcrossLines('"', "backslash")}|${unfinishedQuoted('"', "backslash")}|${BARE_ENTRY_VALUE})`,
   "gi",
 );
 
@@ -771,11 +927,17 @@ const JSON_ENTRY_RE = new RegExp(
  * read: a key with identifier parts around the credential word
  * (`"db_password"`, `"secret_key"`), or a key in single quotes
  * (`{'password': …}`). No rule before read these entries, so the value is
- * taken only when no credential word stands inside it.
+ * taken whole only when no credential word stands inside it; a member of
+ * an object with one inside is read before ({@link JSON_MEMBER_RE}). A
+ * value with one inside that closes on a later line is hidden to its close
+ * and the rest of that line ({@link quotedAcrossLines}): read line by line,
+ * the label's rule would end at its own line and leave the later lines of
+ * the value standing.
  */
 const JSON_WIDE_ENTRY_RE = new RegExp(
-  `((["'\`])${LABEL_PATTERN}\\2\\]?\\s*(?:=>|[:=])\\s*)` +
+  `((["'\`])${LABEL_PATTERN}\\2\\]?\\s*${ENTRY_SIGN}\\s*)` +
     `(${UNFINISHED_HELD}|${keyFreeQuoted('"', "backslash")}|${keyFreeQuoted("'", "backslash")}|` +
+    `${quotedAcrossLines('"', "backslash")}|${quotedAcrossLines("'", "backslash")}|` +
     `${unfinishedQuoted('"', "backslash")}|${unfinishedQuoted("'", "backslash")}|` +
     `${BARE_ENTRY_VALUE})`,
   "gi",
@@ -792,7 +954,7 @@ const JSON_WIDE_ENTRY_RE = new RegExp(
  * to the quote that now closes it.
  */
 const JSON_WIDE_LAST_RE = new RegExp(
-  `((["'\`])${LABEL_PATTERN}\\2\\]?\\s*(?:=>|[:=])\\s*)` +
+  `((["'\`])${LABEL_PATTERN}\\2\\]?\\s*${ENTRY_SIGN}\\s*)` +
     `(${UNFINISHED_HELD}|${quotedOnOneLine('"', "backslash")}|${quotedOnOneLine("'", "backslash")}|` +
     `${quotedAcrossLines('"', "backslash")}|${quotedAcrossLines("'", "backslash")}|` +
     `${unfinishedQuoted('"', "backslash")}|${unfinishedQuoted("'", "backslash")})`,
@@ -813,17 +975,30 @@ const BEARER_RE = new RegExp(
 );
 
 /**
+ * The body of a value in escaped quotes, read as the string inside the
+ * string reads it: the text decodes once to the inner string, where a
+ * backslash escapes the character after it. In the text, two backslashes
+ * are the inner backslash, so they and the escape or character after them
+ * (a backslash and a quote: an inner quote that is no close) are one
+ * character of the value; any other escape (a backslash and `n`) and any
+ * other character are one too; a backslash and the value's quote alone is
+ * no body: it is the close. Each place is read one way only, so the reading
+ * is linear. `\\2` is the quote of the regular expression it stands in.
+ */
+const ESCAPED_BODY = `(?:\\\\\\\\(?:\\\\[^\\r\\n]|[^\\\\\\r\\n])|\\\\(?!\\\\|\\2)[^\\r\\n]|[^\\\\\\r\\n])*`;
+
+/**
  * A JSON entry inside a JSON string, its quotes escaped
  * (`{\\"password\\":\\"abc\\"}` in a logged payload): the value in escaped
- * quotes up to the escaped quote of its kind that a separator, a closing
- * bracket, an escaped line break or the end follows (an escaped quote
- * inside the value is followed by more of the value), or to the end of the
- * line when none does; or a bare word. Replaced
- * by the placeholder in escaped quotes, so the outer string stays a string.
+ * quotes up to the escaped quote its own escapes leave unescaped
+ * ({@link ESCAPED_BODY}), when a separator, a closing bracket, an escaped
+ * line break or the end follows it; else, when no such close stands on the
+ * line, to the end of the line; or a bare word. Replaced by the placeholder
+ * in escaped quotes, so the outer string stays a string.
  */
 const ESCAPED_JSON_ENTRY_RE = new RegExp(
   `(\\\\(["'])${LABEL_PATTERN}\\\\\\2\\s*:\\s*)` +
-    `(\\\\\\2[^\\r\\n]*?\\\\\\2(?=\\s*(?:[,}\\]]|\\\\[nrt]|(?![\\s\\S])))|\\\\\\2[^\\r\\n]*|[^\\s,}\\]\\\\]+)`,
+    `(\\\\\\2${ESCAPED_BODY}\\\\\\2(?=\\s*(?:[,}\\]]|\\\\[nrt]|(?![\\s\\S])))|\\\\\\2[^\\r\\n]*|[^\\s,}\\]\\\\]+)`,
   "gi",
 );
 
@@ -1671,7 +1846,9 @@ export function scanRawOutput(text: string, opts: RedactRawOutputOptions = {}): 
   // first, a value like `"token": "abc123"` could be partially
   // mangled).
   // A value that never closes keeps its opening quote and no closing one
-  // ({@link unfinishedQuote}), in every rule below.
+  // ({@link unfinishedQuote}), in every rule below. A member of an object
+  // first, to its closing quote, whatever stands inside it.
+  out = out.replace(JSON_MEMBER_RE, jsonWideReplacement);
   out = out.replace(
     JSON_ENTRY_RE,
     (match: string, keyPart: string, value: string, ...where: unknown[]) => {
